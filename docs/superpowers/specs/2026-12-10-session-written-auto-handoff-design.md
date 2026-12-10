@@ -109,9 +109,16 @@ calls (the session needs Bash/Read/Write to write the handoff and finish its ste
 `AUTO-HANDOFF-READY: <skill> <path>` and `<path>` exists and is non-empty: run `/clear`; on the
 `clear` SessionStart, submit the seed as a plugin prompt:
 `[auto-handoff] ↪ Handoff from session <short id>. Use <skill> to resume from <path>`
-(the resume line Sam's skills already understand). If the handoff's `**Mode:**` line says
-`overnight`, append ` Overnight mode.` (the marker `fs25-session-handoff` already uses for relayed
-successors). The mod reads the file only for that one line.
+(the resume line Sam's skills already understand). The mod reads the handoff's `**Mode:**` line:
+if it starts with `overnight`, append ` Overnight mode.` (the marker `fs25-session-handoff` uses for
+relayed successors); if it starts with `unattended`, append ` Unattended mode.` (the marker Furrow and
+StitchTracker's handoff skills use, with their `UNATTENDED` file). Anything else: nothing appended.
+That line is all the mod reads from the file.
+
+**Print mode.** The mod does nothing in non-interactive (`claude -p`) sessions: those are existing
+relay successors (Furrow, StitchTracker, fs25's 800k fallback) that own their own chain, and `/clear`
+has no meaning there. The builder finds the reliable signal (`$.session.info()`, surfaces, or an env
+var) and logs `skip print-mode`.
 
 A malformed sentinel or a missing file counts as "no sentinel" (re-nudge, saying what was wrong).
 
@@ -124,9 +131,14 @@ prompt; if it would, defer `/clear` and re-check at the next turn end).
 - *Done or blocked:* the session handles this itself. A resumed session whose handoff says the work
   is done, or whose `## Next` needs Sam, reports and ends its turn without working; it never reaches
   the threshold again, so the chain stops naturally.
-- *No-progress guard:* at each handoff the mod records whether the session made progress — any
-  successful Edit/Write/NotebookEdit or a landed `git commit` (upstream's `extractFacts` already
-  finds both; respect `ignoreFiles`). The handoff file itself does not count. After **2 consecutive
+- *No-progress guard:* progress is measured in git, so work done by subagents counts. When a
+  session starts (seeded or first measured) the mod records `git rev-parse HEAD` and a hash of
+  `git status --porcelain` for the session's cwd (`$.process.run`). At the moment it sends the
+  handoff request it records them again: if HEAD moved or the status hash changed (excluding paths
+  matching `ignoreFiles` and anything under a `handoffs/` directory), the session made progress.
+  Commits made after the request (fs25's WIP commit, DurHack's handoff-file commit) don't count
+  because they come after the snapshot. Outside git, fall back to upstream's `extractFacts`
+  (main-thread Edit/Write/NotebookEdit and landed commits). After **2 consecutive
   seeded sessions with no progress** and no prompt from Sam in between, the mod pauses: no further
   request for this session, sticky panel "auto-handoff paused: two handoffs made no progress", toast,
   log. A prompt from Sam resets the counter (as upstream's `unattended`).
@@ -202,6 +214,15 @@ Additive edits to `SKILL.md` and `references/handoff-template.md`:
     ends overnight mode (next handoff writes `Mode: attended`).
   - Notifications only for: waiting on Sam, blocked, finished. Never per handoff or per task.
 
+### 3b. Project-local handoff skills
+
+`furrow-handoff`, `stitch-handoff`, `durhack-handoff` and any others are **not edited**. They're
+reached through the request text, which carries the whole protocol (finish the step, write the
+handoff your skill's way, list background agents, no resume line, end with the sentinel). Their
+`**Mode:** unattended` is carried forward by the mod's `Unattended mode.` marker (§1). Any commit or
+push a project skill makes as part of writing its handoff is that skill's existing behaviour and is
+left alone.
+
 ### 4. `fs25-session-handoff` (`~/dev/FarmingSimulator/skills/skills/fs25-session-handoff`)
 
 Additive: an "AUTO HANDOFF" section that maps the mod's request onto its existing *Write the
@@ -210,7 +231,11 @@ from the mod: no `handoff.sh relay`, no `claude -p`; end with the sentinel
 (`AUTO-HANDOFF-READY: fs25-session-handoff <path>`). The mod's seed adds "Overnight mode." when the
 handoff's Mode line says so, which the existing successor logic already recognises (marker relay
 count: each mod handoff appends a `relay <n>` line as today; the `relays=` limit still applies in
-fs25 overnight). Its template gets `## Background agents`. Its 800k thresholds are untouched; the
+fs25 overnight). **Sam's decision:** mod handoffs do **not** count against `relays=`. The skill
+appends a log line `handoff <n> <file> <time> (auto-handoff)` to the marker (by hand or a tiny
+`handoff.sh` subcommand, builder's choice) so the morning report can list them, but `handoff.sh
+relay`'s limit check only counts its own `relay` lines. The chain stops on done / blocked / the mod's
+no-progress guard, as everywhere else. Its template gets `## Background agents`. Its 800k thresholds are untouched; the
 mod's 300k comes first.
 
 ### 5. Install
@@ -218,7 +243,13 @@ mod's 300k comes first.
 - `~/.claude/settings.json` `env`: `"CLAUDE_CODE_PLUGIN_DIRS": "/home/samuel/dev/autoHandOff"`
   (merge with any existing value). Threshold stays at the 300k default unless Sam sets it in `/config`.
 - The global context-check hook stays installed, unchanged (safety net).
-- Skill changes are committed in their own repos (AITools, FarmingSimulator) on feature branches.
+- Skill changes: `~/.claude/skills/session-handoff` and `fs25-session-handoff` are symlinks into the
+  working trees of `~/dev/AITools` (on `main`, unrelated uncommitted changes) and
+  `~/dev/FarmingSimulator/skills` (on `feat/fs25-integration`, many uncommitted edits). Per Sam: edit
+  on a `feat/auto-handoff` branch in a **separate git worktree** per repo, so his in-progress work is
+  untouched; they go live when merged into the branch each live checkout has (AITools `main`,
+  FarmingSimulator `feat/fs25-integration`) at the end. Ask Sam before that merge (it lands in a live
+  checkout with uncommitted work; a merge that would touch those files stops and asks).
 
 ## Decided by Sam (2026-12-10)
 
@@ -228,11 +259,16 @@ mod's 300k comes first.
 - No cap; stop on done / blocked / no progress.
 - Background agents keep running across handoffs unless he says otherwise.
 - Approach: forked mod (not a `claude -p` loop).
+- Skill edits: worktree branches, merged into the live checkouts at the end.
+- FS25 overnight: mod handoffs don't count against `relays=`.
 
 ## My calls (Sam to check)
 
 - Re-nudge up to 3 times or threshold + 150k, then give up and leave it to the old hook.
-- No-progress = no edits and no commits; pause after 2 such handoffs in a row.
+- No-progress = git HEAD and working tree unchanged between session start and the handoff request
+  (subagent work counts; handoff-time commits don't); pause after 2 such handoffs in a row.
+- Project-local handoff skills aren't edited; the mod carries `unattended` as well as `overnight`.
+- The mod stays out of `claude -p` sessions.
 - Overnight git default: commit on the feature branch, never push unless told.
 - Drop the Haiku brief, viewer server and status-line link entirely.
 - A question pending when the handoff fires goes into the handoff and is re-asked by the new session.
