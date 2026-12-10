@@ -2,38 +2,30 @@ import { test, expect } from 'claude-code/testing'
 import { linkify } from '../hooks/config.ts'
 
 const PLUGIN = 'auto-handoff'
-const PATH = '/home/me/.claude/state/auto-handoff/dbd019e5-410b-4d91-8db9-6755b2924e48.md'
-const URL = 'http://100.85.122.99:3846/dbd019e5-410b-4d91-8db9-6755b2924e48.html'
-const SEED = `[auto-handoff] ↪ Handoff from session dbd019e5. The previous session hit its context limit and was cleared. Read the brief at ${PATH} before doing anything else (readable copy: ${URL}) and follow its Instructions section. Open your first reply with the line "↪ Handoff from session dbd019e5".`
+const PATH = '/home/me/proj/docs/handoffs/main-2026-12-10-1530.md'
+const SEED = `[auto-handoff] ↪ Handoff from session dbd019e5. Use session-handoff to resume from ${PATH}`
 
 const row = (text: string, origin: Record<string, unknown>) => ({
   component: 'UserMessage' as const,
   props: { text, origin, isExpanded: false } as never,
 })
 
-test('linkify turns the brief path and viewer URL into markdown links', async () => {
+test('linkify turns the handoff path into a file: markdown link', async () => {
   const out = linkify(SEED)
-  expect(out).toContain(`[dbd019e5-410b-4d91-8db9-6755b2924e48.md](file://${PATH})`)
-  expect(out).toContain(`[${URL}](${URL})`)
-  // Everything else stays as written.
-  expect(out.startsWith('[auto-handoff] ↪ Handoff from session dbd019e5.')).toBe(true)
-  expect(out).toContain('follow its Instructions section.')
+  expect(out).toBe(`[auto-handoff] ↪ Handoff from session dbd019e5. Use session-handoff to resume from [main-2026-12-10-1530.md](file://${PATH})`)
 })
 
-test('linkify leaves a seed with no viewer link alone except for the path', async () => {
-  const text = `[auto-handoff] ↪ Handoff from session abc. Read the brief at ${PATH} before doing anything else and follow its Instructions section.`
-  const out = linkify(text)
-  expect(out).toContain(`(file://${PATH})`)
-  expect(out).not.toContain('http')
+test('linkify keeps a trailing mode marker after the link', async () => {
+  const out = linkify(`${SEED} Overnight mode.`)
+  expect(out).toContain(`(file://${PATH}) Overnight mode.`)
 })
 
-test('the seed row draws as a Markdown with clickable links on every surface', async $ => {
+test('the seed row draws as a Markdown with a clickable link on every surface', async $ => {
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ plugin: PLUGIN, surface, ...row(SEED, { kind: 'plugin', name: PLUGIN }) })
     const md = await ui.find({ type: 'Markdown' })
     expect(md).toBeDefined()
-    expect(md?.text).toContain(`(file://${PATH})`)
-    expect(md?.text).toContain(`[${URL}](${URL})`)
+    expect(md?.text).toContain(`[main-2026-12-10-1530.md](file://${PATH})`)
     await ui.unmount()
   }
 })
@@ -47,7 +39,7 @@ test('rows from other plugins or the person are left to the engine', async ($, o
   const cases: Array<[string, Record<string, unknown>]> = [
     [SEED, { kind: 'plugin', name: 'some-other-plugin' }],
     [SEED, { kind: 'composer' }],
-    ['[auto-handoff] Not run: the context is past the handoff threshold.', { kind: 'plugin', name: PLUGIN }],
+    ['[auto-handoff] AUTO HANDOFF: context is at 312k (threshold 300k).', { kind: 'plugin', name: PLUGIN }],
   ]
   for (const [text, origin] of cases) {
     const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', ...row(text, origin) })
