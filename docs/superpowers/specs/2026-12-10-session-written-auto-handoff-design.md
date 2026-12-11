@@ -229,9 +229,7 @@ Additive: an "AUTO HANDOFF" section that maps the mod's request onto its existin
 handoff* (commit WIP, facts, path, template, ledger line) and replaces *Relay* when the request came
 from the mod: no `handoff.sh relay`, no `claude -p`; end with the sentinel
 (`AUTO-HANDOFF-READY: fs25-session-handoff <path>`). The mod's seed adds "Overnight mode." when the
-handoff's Mode line says so, which the existing successor logic already recognises (marker relay
-count: each mod handoff appends a `relay <n>` line as today; the `relays=` limit still applies in
-fs25 overnight). **Sam's decision:** mod handoffs do **not** count against `relays=`. The skill
+handoff's Mode line says so, which the existing successor logic already recognises. **Sam's decision:** mod handoffs do **not** count against `relays=`. The skill
 appends a log line `handoff <n> <file> <time> (auto-handoff)` to the marker (by hand or a tiny
 `handoff.sh` subcommand, builder's choice) so the morning report can list them, but `handoff.sh
 relay`'s limit check only counts its own `relay` lines. The chain stops on done / blocked / the mod's
