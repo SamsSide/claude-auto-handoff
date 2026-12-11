@@ -6,7 +6,10 @@ import { extractFacts, userText } from '../hooks/brief.ts'
 type Calls = {
   steps: number; cleared: number; seeded: string[]; written: Record<string, string>; tokens: number; toasts: string[]
   ran: number; store: Record<string, unknown>; sessionId: string
+  // What `git` answers in the session's cwd; 'none' is not a repository.
+  git: Git | 'none'; gitRuns: string[][]; messages: SessionMessage[]
 }
+type Git = { head: string; diff: string; status: string }
 
 const BASIC: SessionMessage[] = [
   { role: 'user', text: 'please refactor the parser', toolUses: [] },
@@ -29,12 +32,13 @@ const LOG = '/home/test/.claude/state/auto-handoff/auto-handoff.log'
 
 type Opts = {
   tokens: number; files?: Record<string, string>; env?: Record<string, string>; messages?: SessionMessage[]; toolChars?: number
-  store?: Record<string, unknown>; stepUsage?: boolean; clearDenied?: boolean; surfaces?: readonly ('terminal' | 'desktop' | 'mobile' | 'vscode')[]; sessionId?: string
+  store?: Record<string, unknown>; stepUsage?: boolean; clearDenied?: boolean; git?: Git | 'none'; surfaces?: readonly ('terminal' | 'desktop' | 'mobile' | 'vscode')[]; sessionId?: string
 }
 
 // The engine beneath the plugin: everything the mod calls, answered from memory.
 function engine(on: On, opts: Opts): Calls {
-  const calls: Calls = { steps: 0, cleared: 0, seeded: [], written: {}, tokens: opts.tokens, toasts: [], ran: 0, store: { ...(opts.store ?? {}) }, sessionId: opts.sessionId ?? 'old-session' }
+  const calls: Calls = { steps: 0, cleared: 0, seeded: [], written: {}, tokens: opts.tokens, toasts: [], ran: 0, store: { ...(opts.store ?? {}) }, sessionId: opts.sessionId ?? 'old-session',
+    git: opts.git ?? { head: 'aaa111', diff: '', status: '' }, gitRuns: [], messages: opts.messages ?? BASIC }
   let clears = 0
   mock.env(on, { HOME: '/home/test', ...(opts.env ?? {}) })
   clock = mock.clock(on) // the panel's spinner and collapse timers
@@ -64,12 +68,18 @@ function engine(on: On, opts: Opts): Calls {
     if (text === undefined) throw new Error(`ENOENT ${e.path}`)
     return { value: text }
   })
-  on('session.messages', async () => ({ value: opts.messages ?? BASIC }))
+  on('session.messages', async () => ({ value: calls.messages }))
   on('fs.write', async (_$, e) => {
     calls.written[posix(e.path)] = e.text
     return { value: undefined }
   })
   on('process.run', async (_$, e) => {
+    if (e.argv[0] === 'git') {
+      calls.gitRuns.push([...e.argv, `cwd=${e.init?.cwd}`])
+      const g = calls.git
+      const out = g === 'none' ? undefined : e.argv[1] === 'rev-parse' ? `${g.head}\n` : e.argv[1] === 'diff' ? g.diff : e.argv[1] === 'status' ? g.status : ''
+      return { value: { exitCode: out === undefined ? 128 : 0, stdout: out ?? '', stderr: out === undefined ? 'fatal: not a git repository' : '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     // The log's `sh` append is kept in the file store.
     if (e.argv[0] === 'sh' && e.argv[2]?.includes('>> "$2"')) {
       const path = posix(e.argv[5] ?? '')
@@ -558,6 +568,119 @@ describe('clear and seed', () => {
     await $.classic.SessionStart({ source: 'clear' })
     expect(await band($)).toBe('')
     expect(seedsOf(calls)).toEqual([])
+  })
+})
+
+// One seeded session's life: its seed turn sets the floor, it grows past the line, and it is asked.
+// Returns whether it was asked.
+async function seededRound($: Parameters<TestBody>[0], calls: Calls, during?: () => void): Promise<boolean> {
+  calls.tokens = 40_000
+  await step($, 0)
+  during?.()
+  calls.tokens = 310_000
+  const before = calls.store[`fired:${calls.sessionId}`]
+  const r = await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+  expect(before).toBeUndefined()
+  return contextOf(r).length > 0
+}
+
+// The asked session reports its handoff; /clear and the fresh session's SessionStart follow.
+async function reportAndSeed($: Parameters<TestBody>[0], calls: Calls) {
+  const cleared = calls.cleared
+  await $.turn.complete({ ...TURN, answer: SENT })
+  await settle(() => calls.cleared > cleared)
+  await $.classic.SessionStart({ source: 'clear' })
+  await settle(() => seedsOf(calls).length >= calls.cleared)
+}
+
+describe('no-progress guard', () => {
+  test('the start of each session is recorded from git in its cwd', async ($, on) => {
+    const calls = engine(on, { tokens: 100_000, git: { head: 'aaa111', diff: '', status: '' } })
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(String(calls.store['start:old-session'])).toStartWith('aaa111:')
+    expect(calls.gitRuns.map(a => a.slice(0, 2).join(' '))).toEqual(['git rev-parse', 'git diff', 'git status'])
+    expect(calls.gitRuns.every(a => a.at(-1) === 'cwd=/home/test/proj')).toBe(true)
+    await $.turn.complete(TURN)
+    expect(calls.gitRuns.length).toBe(3) // once per session
+  })
+
+  test('two seeded sessions with no progress pause the chain', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile() })
+    await handOff($, calls) // the first session: not checked
+    expect(String(calls.store['start:new-session-1'])).toStartWith('aaa111:')
+    expect(await seededRound($, calls)).toBe(true) // first seeded session, no progress: still asked
+    await reportAndSeed($, calls)
+    expect(await seededRound($, calls)).toBe(false) // second in a row: paused
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(requests(calls)).toEqual([])
+    expect(calls.store['fired:new-session-2']).toBe('paused-no-progress')
+    expect(await band($)).toContain('made no progress')
+    expect(logOf(calls)).toContain('paused')
+  })
+
+  test("a subagent's commit counts as progress", async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile() })
+    await handOff($, calls)
+    // No main-thread edits; HEAD moved (a background agent committed).
+    expect(await seededRound($, calls, () => { calls.git = { head: 'bbb222', diff: '', status: '' } })).toBe(true)
+    await reportAndSeed($, calls)
+    // The counter was reset, so one more session without progress is still asked.
+    expect(await seededRound($, calls)).toBe(true)
+  })
+
+  test('a working-tree change counts as progress; a new handoff file does not', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile() })
+    await handOff($, calls)
+    expect(await seededRound($, calls, () => { calls.git = { head: 'aaa111', diff: '', status: '?? docs/handoffs/main-2.md' } })).toBe(true)
+    await reportAndSeed($, calls)
+    // Only a handoff file changed in the first seeded session, so this is the second without progress.
+    expect(await seededRound($, calls)).toBe(false)
+  })
+
+  test('a typed prompt resets the guard', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile() })
+    await handOff($, calls)
+    expect(await seededRound($, calls)).toBe(true) // one handoff with no progress
+    await reportAndSeed($, calls)
+    await $.prompt.submit({ text: 'keep going', origin: { kind: 'composer' } } as never)
+    expect(await seededRound($, calls)).toBe(true) // still asked, not paused
+  })
+
+  test('a prompt from Sam lifts a pause', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile() })
+    await handOff($, calls)
+    await seededRound($, calls)
+    await reportAndSeed($, calls)
+    expect(await seededRound($, calls)).toBe(false)
+    await $.prompt.submit({ text: 'carry on', origin: { kind: 'bridge' } } as never)
+    expect(await band($)).toBe('')
+    expect(calls.store['fired:new-session-2']).toBeUndefined()
+    const r = await $.tool.call({ tool: 'Read', file_path: '/b.txt' })
+    expect(contextOf(r)[0]).toContain('AUTO HANDOFF')
+  })
+
+  test('outside git, main-thread edits count', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile(), git: 'none' })
+    await handOff($, calls)
+    expect(calls.store['start:new-session-1']).toBe('none')
+    expect(await seededRound($, calls)).toBe(true) // seeded 1: no edits (1)
+    await reportAndSeed($, calls)
+    expect(await seededRound($, calls, () => { calls.messages = [msg('assistant', 'fixing', [edit('/home/test/proj/src/a.ts')])] })).toBe(true) // seeded 2: an edit (reset)
+    calls.messages = BASIC
+    await reportAndSeed($, calls)
+    expect(await seededRound($, calls)).toBe(true) // seeded 3: no edits (1)
+    await reportAndSeed($, calls)
+    expect(await seededRound($, calls)).toBe(false) // seeded 4: no edits (2): paused
+  })
+
+  test('ignoreFiles changes never count as progress', { options: { ignoreFiles: '^cache/' } }, async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile() })
+    await handOff($, calls)
+    expect(await seededRound($, calls, () => { calls.git = { head: 'aaa111', diff: '', status: ' M cache/feed.json' } })).toBe(true)
+    await reportAndSeed($, calls)
+    expect(await seededRound($, calls)).toBe(false)
   })
 })
 

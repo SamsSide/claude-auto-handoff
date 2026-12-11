@@ -1,8 +1,10 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
 import { isSpinning, panelTree } from './panel.tsx'
 import type { Line, Panel } from './panel.tsx'
-import { BRIEF_DIR, DEFAULTS, GIVE_UP_MARGIN, MAX_REQUESTS, MIN_HEADROOM, SEED_PREFIX, k, linkify, parseConfig } from './config.ts'
+import { extractFacts } from './brief.ts'
+import { BRIEF_DIR, DEFAULTS, GIVE_UP_MARGIN, MAX_REQUESTS, MIN_HEADROOM, NO_PROGRESS_LIMIT, SEED_PREFIX, k, linkify, parseConfig } from './config.ts'
 import type { Config } from './config.ts'
+import { fingerprint } from './progress.ts'
 import { modeMarker, parseSentinel, requestText, seedText } from './protocol.ts'
 
 // Past the token threshold the mod asks the working session to write its own handoff with the
@@ -38,6 +40,8 @@ let seededSession: string | undefined
 let floor: number | undefined
 // The handoff the fresh session came from, until its first request is measured and shown on the panel.
 let handedFrom: { tokens: number; link?: string } | undefined
+// Seeded sessions in a row that made no progress; a prompt from the person resets it.
+let noProgress = 0
 // Tokens added since the last response measured the context: tool results and the response's
 // own output. turn.complete alone missed a turn whose reads jumped from 63k straight past the window.
 let unmeasured = 0
@@ -146,6 +150,47 @@ const readText = async ($: EngineInterface, path: string) => {
   return undefined
 }
 
+// The working tree's fingerprint (progress.ts) in the session's cwd, or undefined outside git or
+// when git fails.
+async function snapshot($: EngineInterface): Promise<string | undefined> {
+  try {
+    const cwd = await $.session.cwd()
+    const git = async (...args: string[]) => {
+      const r = await $.process.run(['git', ...args], { cwd })
+      return r.exitCode === 0 ? r.stdout : undefined
+    }
+    const head = await git('rev-parse', 'HEAD')
+    if (head === undefined) return undefined
+    const diff = await git('diff', 'HEAD', '--no-ext-diff')
+    const status = await git('status', '--porcelain', '--untracked-files=all')
+    return diff === undefined || status === undefined ? undefined : fingerprint(head.trim(), diff, status, cfg.ignoreFiles)
+  } catch {
+    return undefined
+  }
+}
+
+// Records where the session started, once: start:<session> is the fingerprint, or 'none' outside git.
+async function recordStart($: EngineInterface, sessionId: string, when: string) {
+  if (await $.store.get(`start:${sessionId}`) !== undefined) return
+  const start = await snapshot($) ?? 'none'
+  await $.store.set(`start:${sessionId}`, start)
+  await log($, `start session=${sessionId} git=${start} (${when})`)
+}
+
+// Whether the seeded session moved the work on: the git fingerprint changed since its start (work a
+// background agent committed counts), or outside git, the main thread edited a file or committed.
+async function madeProgress($: EngineInterface, sessionId: string): Promise<boolean> {
+  const start = await $.store.get(`start:${sessionId}`)
+  const now = await snapshot($)
+  if (typeof start === 'string' && start !== 'none' && now !== undefined) {
+    await log($, `progress session=${sessionId} start=${start} now=${now}`)
+    return now !== start
+  }
+  const facts = extractFacts(await $.session.messages(), cfg.ignoreFiles)
+  await log($, `progress session=${sessionId} outside git: ${facts.filesModified.length} files edited, ${facts.commits.length} commits`)
+  return facts.filesModified.length > 0 || facts.commits.length > 0
+}
+
 // The session reported its handoff and the file is there: clear, and seed at the clear's SessionStart.
 async function clearFor($: EngineInterface, sessionId: string, p: Phase, skill: string, path: string, handoff: string, tokens: number) {
   pending = { oldSession: sessionId, skill, path, tokens, marker: modeMarker(handoff) }
@@ -173,6 +218,17 @@ async function startRequest($: EngineInterface, sessionId: string, tokens: numbe
     await $.store.set(`fired:${sessionId}`, `skipped-${skip}`)
     await log($, `skip ${skip} session=${sessionId} tokens=${tokens}`)
     return false
+  }
+  // Only a seeded session is checked: the session the person started is theirs.
+  if (sessionId === seededSession) {
+    if (await madeProgress($, sessionId)) noProgress = 0
+    else if (++noProgress >= NO_PROGRESS_LIMIT) {
+      await $.store.set(`fired:${sessionId}`, 'paused-no-progress')
+      await log($, `paused session=${sessionId}: ${noProgress} seeded sessions in a row made no progress; send a message to resume`)
+      showPanel($, { header: { mark: 'warn', text: 'auto-handoff paused: two handoffs made no progress' }, steps: [{ mark: 'warn', text: 'send a message to resume' }], sticky: true },
+        'auto-handoff paused: two handoffs made no progress. Send a message to resume')
+      return false
+    }
   }
   phase.set(sessionId, { state: 'requested', attempts: 0, delivered: false })
   await $.store.set(`fired:${sessionId}`, 'requested:0')
@@ -320,6 +376,7 @@ export const register: Register = (on, options) => {
       const tokens = (await $.session.usage()).context.tokens
       const sessionId = await $.session.id()
       await adoptSeeded($, sessionId)
+      if (tokens !== undefined && sessionId !== seededSession) await recordStart($, sessionId, 'first measured turn')
       if (sessionId === seededSession && floor === undefined && tokens !== undefined) {
         // Fallback only: turn.step sets the floor from the seed turn's first response. Reached
         // when that response carried no usage.
@@ -423,9 +480,17 @@ export const register: Register = (on, options) => {
   // goes out again at the next tool result or turn end.
   on('prompt.submit', async ($, e, next) => {
     if (e.origin && USER_ORIGINS.has(e.origin.kind)) {
+      noProgress = 0
       try {
-        const p = phase.get(await $.session.id())
+        const sessionId = await $.session.id()
+        const p = phase.get(sessionId)
         if (p) p.delivered = false
+        // The pause panel's "send a message to resume" is done: the session can be asked again.
+        if (await $.store.get(`fired:${sessionId}`) === 'paused-no-progress') {
+          await $.store.delete(`fired:${sessionId}`)
+          await log($, `resumed session=${sessionId}: a prompt from the person`)
+          hidePanel($)
+        }
       } catch (err) {
         await log($, `prompt.submit error ${String(err)}`)
       }
@@ -451,6 +516,7 @@ export const register: Register = (on, options) => {
       // A session with no lineage started its chain at depth 1; one seeded before depth existed stays unknown.
       const prior = own ? own.depth : 1
       await $.store.set(`lineage:${newSession}`, { from: p.oldSession, chain: own?.chain ?? p.oldSession, depth: prior !== undefined ? prior + 1 : undefined })
+      await recordStart($, newSession, 'seeded')
       handedFrom = { tokens: p.tokens, link: `file://${p.path}` }
       steps($, [{ mark: 'done', text: 'handoff written' }, { mark: 'done', text: 'cleared' }, { mark: 'spin', text: 'starting the fresh session' }])
       // One line on screen: the resume line the handoff skills understand. The model reads the file.
