@@ -1,99 +1,88 @@
-# claude-auto-handoff
+# claude-auto-handoff (session-written fork)
 
-A Claude Code mod that hands a long session off to a fresh one before the context fills up. It replaces auto-compact.
+A fork of [alexknowshtml/claude-auto-handoff](https://github.com/alexknowshtml/claude-auto-handoff) (MIT) by Alex Hillman. Upstream's mechanism is kept: at a token threshold the mod runs `/clear` and seeds the fresh session with one line. What changed is who writes the handoff. Upstream had Haiku summarise the transcript. Here the working session writes it itself, with the project's own handoff skill, so the file has real git facts and the project's template.
 
-At the threshold, Haiku writes a structured handoff brief to disk. Then the mod runs `/clear` and seeds the new session with one line that points at the brief. The fresh session reads the brief and keeps working.
-
-![auto-handoff in a live session: the tool gate stops a read at the threshold, the panel walks through the brief and /clear, and the fresh session picks the work back up](docs/demo.gif)
-
-A live run on Haiku with the threshold at 80k. The mod refuses a read at the threshold, writes the brief, clears, and the fresh session is back at work about 7 seconds later at 31k. ([video](docs/demo.mp4))
-
-## Why not auto-compact?
-
-Auto-compact summarizes in place, and you can't control what it keeps. A handoff brief has a fixed structure that you can edit. It covers work in progress, decisions, assumptions to verify, dead ends, your last request and whether it was answered, and the next step. The files, commits and issues sections come from the transcript in code, so they don't depend on the model's memory.
+The point is long unattended work. A session that reaches the threshold hands off on its own, the fresh session picks the work up straight away, and the chain keeps going until the work is done, blocked on you, or no longer making progress. It all happens in one interactive process, so Remote Control and the phone app keep working throughout.
 
 ## What happens
 
-1. **Threshold.** The mod checks the context size after each turn and before each model request, including tool output that hasn't been measured yet. Once it's past the threshold, the mod refuses new tool calls, so one burst of reads can't overflow the window. Unmeasured tool output is an estimate that can run high, so the real size sometimes comes in under the threshold. A refused call still ends in a handoff, at the next request or the end of the turn.
-2. **Brief.** Haiku writes the brief from the transcript. If Haiku fails, a facts-only brief stands in. Briefs go to `~/.claude/state/auto-handoff/<session-id>.md`.
-3. **Clear and seed.** The mod runs `/clear` and sends the fresh session one line: read the brief and follow its Instructions section. In the transcript, that line's brief path and viewer URL are drawn as links. Claude Code makes them clickable only when it detects a terminal that supports links. Over plain SSH it usually doesn't, so set `FORCE_HYPERLINK=1` if your terminal handles links, or use the status line link below.
-4. **A panel above the prompt.** It shows each step with a braille spinner on the one still running: writing the brief, clearing, starting the fresh session. Once the new session is measured it reads `✓ handed off · 162k → 45k` with an `open brief` link, then collapses after 10 seconds. Failures, the loop-guard pause, a facts-only brief and a too-tight threshold stay up until you press Dismiss. Typing `/clear` yourself closes the panel, including one waiting for Dismiss, unless a handoff is running. The panel steps aside while a survey holds that band. The band is drawn on the terminal and desktop only, so on the mobile app or in VS Code the threshold, the result, and anything that stays up also arrive as a toast.
-5. **Viewer.** Each brief also gets a readable page in `~/.claude/state/auto-handoff/pages/`. The page shows the brief and every handoff in the same run, linked in order. The served link is short, like `http://100.x.y.z:3846/1a2b3c4d`, so it fits on one line on a phone. By default the mod serves these pages on your Tailscale IP at port 3846, so you can open them from any device on your tailnet. Devices off your tailnet can't reach them. The server starts with the first session that loads the mod and runs while that session is open; if it stops, including when the mod reloads, the next session to finish a turn starts it again. A session that finds the port already taken logs one line and leaves the running server alone, since it serves the same pages. Without Tailscale, the mod serves on `127.0.0.1` instead, so the link opens only on this machine. If Tailscale comes up later, a session already serving on localhost keeps using it; the next new session can serve on the Tailscale IP.
-6. **Status line link (optional).** `statusline/handoff-link.sh` wraps your status line command and adds a `↪ <link>` line when the session came from a handoff. Set it as the `statusLine` command in `~/.claude/settings.json`, with your existing command after it:
+1. **Request.** Once the context passes the threshold (300k by default), the mod asks the session for a handoff. The request rides on the next tool result, in the text the model reads after the result and you never see. If the turn ends with no tool call, the mod sends it as a plugin prompt instead. No tool call is refused and no turn is cut short: the session needs its tools to finish its step and write the file.
+2. **The session writes the handoff.** It finishes only the step in flight, then writes the handoff with the project's handoff skill (`handoff.py detect` finds it; `session-handoff` is the fallback). Auto mode means no questions about the handoff and no resume line. It lists any background agents still running and ends its turn with one line:
 
-   ```json
-   "statusLine": { "type": "command", "command": "~/claude-auto-handoff/statusline/handoff-link.sh ~/.claude/my-statusline.sh" }
+   ```
+   AUTO-HANDOFF-READY: <skill name> <absolute path of the handoff file>
    ```
 
-   It needs `jq`. It finds the link in the previous brief's header, which names this session in `to:` and the page in `viewer:`.
+3. **Clear and seed.** If that line is the last sentinel line of the answer and the file exists and isn't empty, the mod runs `/clear` and sends the fresh session:
 
-Loop guards stop a fresh session that starts large from handing off again right away. They also cap how many handoffs run in a row before you type something.
+   ```
+   [auto-handoff] ↪ Handoff from session 1a2b3c4d. Use session-handoff to resume from /path/to/handoff.md
+   ```
+
+   If the handoff's `**Mode:**` line starts with `overnight`, ` Overnight mode.` is appended; if it starts with `unattended`, ` Unattended mode.` is. That line is the only thing the mod reads from the file. In the transcript the path is drawn as a `file://` link.
+4. **Panel.** A panel above the prompt follows the steps: `handoff requested` → `handoff written` → `clearing` → `starting the fresh session` → `✓ handed off · 312k → 38k` with an `open handoff` link. It collapses 10 seconds after the hand-off. Failures and the pause stay up until you press Dismiss. On the mobile app and in VS Code, which don't draw the panel, the key moments arrive as toasts.
+
+A seeded session is asked no sooner than 40k past the size it started at (its floor), however low the threshold is set. If the threshold is that tight, the panel says where the line actually is.
+
+## The protocol
+
+Any handoff skill can take part. The request text carries the whole protocol, so a project's own skill needs no changes to follow it:
+
+- finish only the step in flight; start nothing new; don't stop or wait on background agents;
+- write the handoff the skill's usual way, in auto mode: no `AskUserQuestion` about the handoff, no resume line;
+- list the running background agents (id or name, what each was asked, its output file, what to do with its result), or say none;
+- end the turn with exactly one line, on its own: `AUTO-HANDOFF-READY: <skill name> <absolute path>`.
+
+A sentinel quoted inside a sentence doesn't count; only a line that is the sentinel does. A malformed line, a relative path or a missing or empty file counts as no sentinel, and the next request says what was wrong.
+
+## When it stops
+
+There is no cap on handoffs in a row. The chain stops when:
+
+- **The work is done or blocked.** The resumed session reports and ends its turn without working, so it never reaches the threshold again.
+- **The session doesn't write a handoff.** If a turn ends without a usable sentinel, the mod asks again. After 3 requests, or once the context passes threshold + 150k, it gives up on that session. The panel shows the failure, and whatever else watches your context (a context-check hook, say) takes over.
+- **Handoffs stop making progress.** Progress is measured in git, so work a background agent commits or leaves in the tree counts. When a session starts, the mod records `git rev-parse HEAD` and a hash of `git diff HEAD` and `git status --porcelain` in the session's folder. When it asks for the handoff it takes them again. Files under any `handoffs/` folder and paths matching `ignoreFiles` never count, and commits made while writing the handoff come after the second snapshot, so they don't either. Outside git, the session's own edits and commits count instead. After 2 seeded sessions in a row with no progress the mod pauses: no more requests, a panel that stays up, and a toast. Send any message to resume. A message you type (or send from the phone) also resets the count.
+
+## Background agents
+
+Running background agents are left alone across a handoff. The request tells the session not to stop or wait on them and to list them in the handoff; the resumed session checks for their results and reads their output files if the notification didn't arrive.
+
+## Print mode and kill switches
+
+The mod does nothing in `claude -p` runs (a session with no surfaces). Those are relay successors that own their own chain, and `/clear` means nothing there. The log says `skip print-mode`.
+
+- `AUTO_HANDOFF_DISABLE=1` turns the mod off for one session.
+- `DISABLE_AUTO_COMPACT` also turns it off: something else owns the context limit, such as a wrapper that pipes the session, where `/clear` would break the pipe.
+
+## Configure
+
+Settings are rows in `/config` under auto-handoff, stored in `~/.claude/settings.json` under `pluginConfigs`.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `threshold` | `300000` | Context tokens at which the session is asked for its handoff. Sized for a 1M window. A seeded session is asked no sooner than 40k past its starting size |
+| `ignoreFiles` | blank | Regex for changed files that never count as progress, such as caches or synced state. In git it's matched against the repo-relative path; outside git, against the edited file's path |
+
+`AUTO_HANDOFF_TOKENS=60000` overrides the threshold, for example to watch a handoff without filling 300k first. It stays set in that shell afterwards; if it leaves a seeded session less than 40k of room, the panel names it.
 
 ## Install
 
 Requires a Claude Code build with mods (function-hook plugins).
 
 ```sh
-git clone https://github.com/alexknowshtml/claude-auto-handoff.git ~/claude-auto-handoff
+git clone https://github.com/SamsSide/claude-auto-handoff.git ~/claude-auto-handoff
 claude --plugin-dir ~/claude-auto-handoff
 ```
 
-To load it in every session, set `CLAUDE_CODE_PLUGIN_DIRS` to the folder in your shell environment, or in the `env` block of `~/.claude/settings.json`:
+To load it in every session, set `CLAUDE_CODE_PLUGIN_DIRS` in your shell or in the `env` block of `~/.claude/settings.json`:
 
 ```json
 { "env": { "CLAUDE_CODE_PLUGIN_DIRS": "~/claude-auto-handoff" } }
 ```
 
-## Configure
-
-Every setting is a row in `/config` under auto-handoff. They're stored in `~/.claude/settings.json` under `pluginConfigs`.
-
-| Setting | Default | What it does |
-|---|---|---|
-| `threshold` | `160000` | Context tokens that trigger a handoff. Sized for a 200k window: it leaves room for the brief and the turn in flight. A seeded session hands off no sooner than 40k past its own starting size, whatever this says; set it lower than that and the panel tells you where the line actually is |
-| `maxConsecutiveHandoffs` | `2` | Handoffs allowed before you type a prompt; past this, the mod pauses until you do |
-| `briefTemplate` | `~/.claude/auto-handoff/brief.md` | Your copy of the sections Haiku writes |
-| `instructionsTemplate` | `~/.claude/auto-handoff/instructions.md` | Your copy of what the fresh session is told to do |
-| `ignoreFiles` | blank | Regex for edited files to leave out of the brief, such as caches or synced state |
-| `viewer` | `tailscale:3846` | Where to serve the brief pages, as `host:port`. `tailscale` as the host means this machine's Tailscale IP, or `127.0.0.1` when Tailscale isn't set up. Leave blank for no server; the link is then the local file |
-
-Environment variables:
-
-- `AUTO_HANDOFF_TOKENS=60000` overrides the threshold for one run, so you can watch a handoff without filling 160k first. It stays set in that shell after the test. Seeded sessions start near 45k, so a value under about 85k leaves them less than 40k of room: the mod then hands off at start + 40k instead and the panel shows `threshold 60k (AUTO_HANDOFF_TOKENS) leaves 15k ...` so you know the override is still live.
-- `AUTO_HANDOFF_DISABLE=1` turns the mod off for one session, viewer server included.
-- `DISABLE_AUTO_COMPACT` also turns it off. When something else manages the context limit, such as a wrapper that pipes the session, `/clear` would break that pipe. The viewer server still runs there.
-
-## Change the brief's structure and rules
-
-The brief is shaped by two markdown files. The defaults live in this repo's [`templates/`](templates/) folder:
-
-- **[`templates/brief.md`](templates/brief.md)** is the prompt Haiku gets after the transcript. Each `## ` heading is a section of the brief.
-- **[`templates/instructions.md`](templates/instructions.md)** goes at the top of the brief and tells the fresh session what to do with it.
-
-On a session's first start, the mod copies both files to `~/.claude/auto-handoff/` if they aren't there yet. Edit those copies, not the ones in the repo, so a `git pull` never overwrites your changes. The next handoff uses your version.
-
-To get the current default back, delete your copy. The next start copies it fresh. To keep your files somewhere else, point `briefTemplate` or `instructionsTemplate` in `/config` at them.
-
-### Editing `brief.md`
-
-Add, remove, rename or reorder `## ` sections. The text under each heading tells Haiku what to put there. A Haiku reply counts as valid if it contains at least one of your headings. Otherwise the mod falls back to a facts-only brief.
-
-Leave out files and commits sections. The mod adds them from the transcript in code.
-
-### Editing `instructions.md`
-
-It has one switch:
-
-```md
-{{#priority}}Shown when the last request is not fully answered.{{/priority}}
-{{^priority}}Shown when it is.{{/priority}}
-```
-
-The switch reads the brief's `## Last Request from the User` section and its `Status:` line. Keep both in `brief.md` if you want it to work.
-
 ## Logs
 
-Everything the mod does is logged to `~/.claude/state/auto-handoff/auto-handoff.log`.
+Everything the mod does goes to `~/.claude/state/auto-handoff/auto-handoff.log`: the threshold tripping, each request, the sentinel and file, the git snapshots, the clear and the seed.
 
 ## Develop
 
@@ -102,22 +91,13 @@ claude plugin validate .
 claude plugin test .
 ```
 
-The mod hot-reloads when you save while it's loaded with `--plugin-dir`.
+The mod hot-reloads when you save while it's loaded with `--plugin-dir`. A request or a seeded session in progress survives the reload through the mod's store.
 
 ## Changelog
 
-- **0.8.7** On Windows the mod no longer runs anything through `sh`. On some machines those calls reached `cmd` instead, which left empty folders (`$1`, `if`, `nohup`) and a file named `$5` in the project folder. The viewer server doesn't start on Windows yet, so the link stays the local file (#4).
-- **0.8.6** On a machine without `sh` (Windows), the brief page is still written, and the link opens it as a local file instead of a server that never started. The viewer no longer shells out to `mkdir`.
-- **0.8.5** Windows support, from [@davidboomcycle](https://github.com/davidboomcycle) (#3). The mod falls back to `USERPROFILE` when `HOME` is unset, so briefs no longer land in `<project>/undefined/`. Where there is no `sh`, the log is written through `$.fs`. The tests pass on Windows. The viewer server still needs a POSIX shell.
-- **0.8.4** Any token figure in Haiku's brief that isn't in Handoff Numbers is marked `[unverified: not in Handoff Numbers]` and logged. The figure is marked, not removed.
-- **0.8.3** The brief gets the real numbers: tokens at handoff, the threshold and where it came from, the session's starting size, and how many handoffs ran with no message from you. Haiku must copy them or write "unknown", so a brief can no longer invent a figure like "burned its 200k budget".
-- **0.8.2** A refused tool call always ends in a handoff, even when the real size measures under the threshold. Your own `/clear` closes the panel. A second session that finds the viewer port taken exits quietly instead of logging a stack trace.
-- **0.8.1** On the mobile app and in VS Code, which don't draw the panel, the threshold, the result and anything that stays up also arrive as toasts.
-- **0.8.0** A panel above the prompt replaces the toasts, with a spinner on each step and an `open brief` link.
-- **0.7.0** A seeded session hands off no sooner than 40k past its starting size. When the threshold is set tighter than that, the panel says so and names the setting. The viewer serves on `127.0.0.1` when Tailscale isn't available.
-- **0.6.0** A viewer page for each brief, served on your Tailscale IP with short links. The pages in a chain link to each other. The seed row's links are clickable, and the status line script adds a handoff link.
-- **0.5.0** First release: a Haiku brief, `/clear` and a seed prompt. It includes the tool gate, the check before each request, auto-compact replaced by a handoff, and the loop guards.
+- **0.9.0** Fork. The working session writes the handoff with the project's handoff skill and reports it with `AUTO-HANDOFF-READY: <skill> <path>`; the mod clears and seeds `Use <skill> to resume from <path>`, carrying an overnight or unattended Mode. The threshold is 300k. Tool calls are never refused and turns never stopped; the request rides on a tool result or a plugin prompt, with up to 3 requests before giving up. The cap on handoffs in a row is gone, replaced by a git-based no-progress guard. The mod stays out of `claude -p` runs. Removed: the Haiku brief, its templates, the viewer server and pages, the status line script, and the `maxConsecutiveHandoffs`, `briefTemplate`, `instructionsTemplate` and `viewer` settings.
+- **0.8.7 and earlier** Upstream; see [alexknowshtml/claude-auto-handoff](https://github.com/alexknowshtml/claude-auto-handoff).
 
 ## License
 
-MIT
+MIT. Original work by Alex Hillman; see [LICENSE](LICENSE).
