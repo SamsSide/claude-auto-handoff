@@ -29,7 +29,7 @@ const LOG = '/home/test/.claude/state/auto-handoff/auto-handoff.log'
 
 type Opts = {
   tokens: number; files?: Record<string, string>; env?: Record<string, string>; messages?: SessionMessage[]; toolChars?: number
-  store?: Record<string, unknown>; stepUsage?: boolean; surfaces?: readonly ('terminal' | 'desktop' | 'mobile' | 'vscode')[]; sessionId?: string
+  store?: Record<string, unknown>; stepUsage?: boolean; clearDenied?: boolean; surfaces?: readonly ('terminal' | 'desktop' | 'mobile' | 'vscode')[]; sessionId?: string
 }
 
 // The engine beneath the plugin: everything the mod calls, answered from memory.
@@ -82,6 +82,7 @@ function engine(on: On, opts: Opts): Calls {
     return { value: undefined }
   })
   on('command.run', async () => {
+    if (opts.clearDenied) throw new Error('not now')
     calls.cleared++
     calls.sessionId = `new-session-${++clears}`
     return {}
@@ -332,6 +333,231 @@ describe('requesting the handoff', () => {
     const calls = engine(on, { tokens: 1_000 })
     await $.classic.SessionStart({ source: 'clear' })
     expect(calls.seeded.length).toBe(0)
+  })
+})
+
+const HANDOFF = '/home/test/proj/docs/handoffs/main-x.md'
+const SENT = `Written.\nAUTO-HANDOFF-READY: session-handoff ${HANDOFF}`
+const handoffFile = (mode = 'attended') => ({ [HANDOFF]: `# Session handoff\n**Mode:** ${mode}\n\n## Next\n1. carry on\n` })
+const seedsOf = (calls: Calls) => calls.seeded.filter(t => t.startsWith('[auto-handoff] ↪'))
+
+// Request, the session reports its file, /clear, and the fresh session's SessionStart.
+async function handOff($: Parameters<TestBody>[0], calls: Calls, answer = SENT) {
+  const cleared = calls.cleared
+  const seeds = seedsOf(calls).length
+  await $.tool.call({ tool: 'Read', file_path: '/a.txt' }) // the request rides on this result
+  await $.turn.complete({ ...TURN, answer })
+  await settle(() => calls.cleared > cleared)
+  if (calls.cleared === cleared) return
+  await $.classic.SessionStart({ source: 'clear' })
+  await settle(() => seedsOf(calls).length > seeds)
+}
+
+describe('clear and seed', () => {
+  test('sentinel with an existing file: clear, then seed the resume line', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, files: handoffFile() })
+    await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    await $.turn.complete({ ...TURN, answer: SENT })
+    await settle(() => calls.cleared > 0)
+    expect(calls.cleared).toBe(1)
+    expect(calls.store['fired:old-session']).toBe('clearing')
+    await $.classic.SessionStart({ source: 'clear' })
+    await settle(() => seedsOf(calls).length > 0)
+    expect(calls.seeded.at(-1)).toBe('[auto-handoff] ↪ Handoff from session old-sess. Use session-handoff to resume from /home/test/proj/docs/handoffs/main-x.md')
+    expect(calls.store['fired:old-session']).toBe('seeded:new-session-1')
+    expect(calls.store['lineage:new-session-1']).toEqual({ from: 'old-session', chain: 'old-session', depth: 2 })
+    expect(requests(calls)).toEqual([]) // the request went out in the tool result only
+    expect(logOf(calls)).toContain(`handoff written session=old-session skill=session-handoff path=${HANDOFF}`)
+  })
+
+  test('overnight and unattended handoffs carry their marker', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, files: handoffFile('overnight — finish the parser; no pushes') })
+    await handOff($, calls)
+    expect(seedsOf(calls).at(-1)).toEndWith(`resume from ${HANDOFF} Overnight mode.`)
+  })
+
+  test('an unattended handoff carries its marker', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, files: handoffFile('unattended (relay 1 of 6)') })
+    await handOff($, calls)
+    expect(seedsOf(calls).at(-1)).toEndWith(`resume from ${HANDOFF} Unattended mode.`)
+  })
+
+  test('a sentinel naming a missing file re-nudges with the reason', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000 })
+    await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    await $.turn.complete({ ...TURN, answer: SENT })
+    await settle(() => calls.seeded.length > 0)
+    expect(calls.cleared).toBe(0)
+    expect(requests(calls).at(-1)).toContain(`handoff file not found: ${HANDOFF}`)
+    expect(requests(calls).at(-1)).toContain('request 2 of 3')
+    // The next plain miss does not repeat the old reason.
+    await $.turn.complete(TURN)
+    await settle(() => requests(calls).length > 1)
+    expect(requests(calls).at(-1)).toContain('request 3 of 3')
+    expect(requests(calls).at(-1)).not.toContain('not found')
+  })
+
+  test('an empty handoff file counts as missing', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, files: { [HANDOFF]: '  \n' } })
+    await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    await $.turn.complete({ ...TURN, answer: SENT })
+    await settle(() => calls.seeded.length > 0)
+    expect(calls.cleared).toBe(0)
+    expect(requests(calls).at(-1)).toContain('handoff file not found')
+  })
+
+  test('a malformed sentinel re-nudges with what was wrong', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, files: handoffFile() })
+    await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    await $.turn.complete({ ...TURN, answer: 'AUTO-HANDOFF-READY: session-handoff docs/handoffs/main-x.md' })
+    await settle(() => calls.seeded.length > 0)
+    expect(calls.cleared).toBe(0)
+    expect(requests(calls).at(-1)).toContain('path is not absolute')
+  })
+
+  test('a sentinel quoted mid-line is not the sentinel', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, files: handoffFile() })
+    await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    await $.turn.complete({ ...TURN, answer: `I will end with \`AUTO-HANDOFF-READY: session-handoff ${HANDOFF}\` once it is written.` })
+    await settle(() => calls.seeded.length > 0)
+    expect(calls.cleared).toBe(0)
+    expect(requests(calls).length).toBe(1)
+  })
+
+  test('a sentinel before any request is ignored', async ($, on) => {
+    const calls = engine(on, { tokens: 100_000, files: handoffFile() })
+    await $.turn.complete({ ...TURN, answer: SENT })
+    await settle(() => false)
+    expect(calls.cleared).toBe(0)
+    expect(calls.seeded).toEqual([])
+  })
+
+  test('a rejected /clear leaves the session requested, and the next turn asks again', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, files: handoffFile(), clearDenied: true })
+    await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    await $.turn.complete({ ...TURN, answer: SENT })
+    await settle(() => logOf(calls).includes('clear rejected'))
+    expect(calls.store['fired:old-session']).toBe('requested:1')
+    expect(await band($)).toContain('/clear was rejected')
+    await $.turn.complete(TURN)
+    await settle(() => requests(calls).length > 0)
+    expect(requests(calls)[0]).toContain('request 2 of 3')
+    expect(requests(calls)[0]).toContain('/clear was rejected')
+  })
+
+  test('a hot-reloaded seeded session is not requested again at once', async ($, on) => {
+    // The reload wiped the module's memory of the seed; the store still has the lineage.
+    const calls = engine(on, {
+      tokens: 40_000, stepUsage: true, sessionId: 'new-1', env: { AUTO_HANDOFF_TOKENS: '50000' },
+      store: { 'fired:old-session': 'seeded:new-1', 'lineage:new-1': { from: 'old-session', chain: 'old-session', depth: 2 } },
+    })
+    await step($, 0) // floor 40k: the line moves to 80k
+    calls.tokens = 60_000
+    const r = await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(contextOf(r)).toEqual([])
+    expect(calls.seeded).toEqual([])
+    calls.tokens = 85_000
+    await $.turn.complete(TURN)
+    await settle(() => calls.seeded.length > 0)
+    expect(requests(calls).length).toBe(1)
+  })
+
+  test('a seeded session keeps its floor across a hot reload', async ($, on) => {
+    const calls = engine(on, {
+      tokens: 60_000, sessionId: 'new-1', env: { AUTO_HANDOFF_TOKENS: '50000' },
+      store: { 'lineage:new-1': { from: 'old-session', chain: 'old-session', depth: 2 }, 'floor:new-1': 45_000 },
+    })
+    await $.turn.complete(TURN) // 60k: under 45k + 40k
+    await settle(() => false)
+    expect(calls.seeded).toEqual([])
+    calls.tokens = 86_000
+    await $.turn.complete(TURN)
+    await settle(() => calls.seeded.length > 0)
+    expect(requests(calls).length).toBe(1)
+  })
+
+  test('the seeded session gets 40k headroom above its floor', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile() })
+    await handOff($, calls)
+    expect(calls.cleared).toBe(1)
+    calls.tokens = 290_000
+    await step($, 0) // the seed turn's first request: floor 290k, line 330k
+    calls.tokens = 320_000
+    const r = await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    await $.turn.complete(TURN)
+    await settle(() => false)
+    expect(contextOf(r)).toEqual([])
+    expect(requests(calls)).toEqual([])
+    calls.tokens = 335_000
+    await $.turn.complete(TURN)
+    await settle(() => requests(calls).length > 0)
+    expect(requests(calls).length).toBe(1)
+    expect(calls.store['fired:new-session-1']).toBe('requested:1')
+  })
+
+  test('a chain of handoffs keeps its lineage', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile() })
+    await handOff($, calls)
+    calls.tokens = 40_000
+    await step($, 0)
+    calls.tokens = 310_000
+    await handOff($, calls)
+    expect(calls.cleared).toBe(2)
+    expect(seedsOf(calls).at(-1)).toContain('Handoff from session new-sess')
+    expect(calls.store['lineage:new-session-2']).toEqual({ from: 'new-session-1', chain: 'old-session', depth: 3 })
+  })
+
+  test('the panel walks requested → written → clearing → handed off, then collapses', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile() })
+    expect(await band($)).toBe('')
+    await $.tool.call({ tool: 'Read', file_path: '/a.txt' })
+    expect(await band($)).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] handoff requested/)
+    await $.turn.complete({ ...TURN, answer: SENT })
+    await settle(() => calls.cleared > 0)
+    const clearing = await band($)
+    expect(clearing).toContain('auto-handoff · 310k / 300k')
+    expect(clearing).toContain('✓ handoff written')
+    expect(clearing).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] clearing/)
+    await clock.advance(100)
+    expect(await band($)).not.toBe(clearing) // the spinner moved
+
+    await $.classic.SessionStart({ source: 'clear' })
+    await settle(() => seedsOf(calls).length > 0)
+    expect(await band($)).toContain('✓ cleared')
+    expect(await band($)).toContain('starting the fresh session')
+
+    calls.tokens = 40_000
+    await step($, 0) // the seed turn's first request
+    const done = await band($)
+    expect(done).toContain('✓ handed off · 310k → 40k')
+    expect(done).toContain(`[open handoff](file://${HANDOFF})`)
+    expect(done).not.toContain('Dismiss')
+    await clock.advance(10_000)
+    expect(await band($)).toBe('')
+    expect(calls.toasts).toEqual([])
+  })
+
+  test('on the mobile app, which draws no band, the key moments go out as toasts', async ($, on) => {
+    const calls = engine(on, { tokens: 310_000, stepUsage: true, files: handoffFile(), surfaces: ['terminal', 'mobile'] })
+    await handOff($, calls)
+    calls.tokens = 40_000
+    await step($, 0)
+    await settle(() => calls.toasts.length > 1)
+    expect(calls.toasts).toEqual(['context 310k is past 300k: handoff requested', '↪ handed off · 310k → 40k'])
+  })
+
+  test("the person's own /clear dismisses the panel and seeds nothing", async ($, on) => {
+    const calls = engine(on, { tokens: 310_000 })
+    await $.turn.complete(TURN)
+    await settle(() => calls.seeded.length > 0)
+    for (let i = 0; i < 3; i++) await $.turn.complete(TURN) // gives up: a sticky panel
+    await settle(() => calls.store['fired:old-session'] === 'gave-up')
+    expect(await band($)).toContain('did not write a handoff')
+    await $.classic.SessionStart({ source: 'clear' })
+    expect(await band($)).toBe('')
+    expect(seedsOf(calls)).toEqual([])
   })
 })
 

@@ -3,7 +3,7 @@ import { isSpinning, panelTree } from './panel.tsx'
 import type { Line, Panel } from './panel.tsx'
 import { BRIEF_DIR, DEFAULTS, GIVE_UP_MARGIN, MAX_REQUESTS, MIN_HEADROOM, SEED_PREFIX, k, linkify, parseConfig } from './config.ts'
 import type { Config } from './config.ts'
-import { requestText } from './protocol.ts'
+import { modeMarker, parseSentinel, requestText, seedText } from './protocol.ts'
 
 // Past the token threshold the mod asks the working session to write its own handoff with the
 // project's handoff skill, and to end its turn with a sentinel line naming the file. Then it runs
@@ -22,14 +22,19 @@ const LOG = `~/${BRIEF_DIR}/auto-handoff.log`
 
 // A session asked for its handoff. attempts: requests sent so far. delivered: the latest request
 // reached the model; a prompt from the person clears it, so the request goes out again.
-// problem: why the last sentinel was not usable, for the next request.
+// problem: why the last sentinel was not usable, said once in the next request.
 type Phase = { state: 'requested'; attempts: number; delivered: boolean; problem?: string }
+const CLEAR_REJECTED = 'the handoff was fine, but /clear was rejected; report the same file again'
 
 // Module variables survive /clear; $.state does not. The store mirrors what must survive a hot
 // reload: fired:<session> is requested:<attempts> | clearing | seeded:<new> | gave-up |
 // paused-no-progress | skipped-<reason>.
 const phase = new Map<string, Phase>()
+// A handoff the session reported, between its turn's end and the fresh session's SessionStart.
+type Pending = { oldSession: string; skill: string; path: string; tokens: number; marker: string }
+let pending: Pending | undefined
 let seededSession: string | undefined
+// The seeded session's size at its first request; mirrored to the store as floor:<session>.
 let floor: number | undefined
 // The handoff the fresh session came from, until its first request is measured and shown on the panel.
 let handedFrom: { tokens: number; link?: string } | undefined
@@ -99,6 +104,66 @@ async function phaseOf($: EngineInterface, sessionId: string): Promise<Phase | u
   return restored
 }
 
+// The seeded session's place in its chain, in the store as lineage:<session>: a hot reload resets
+// module variables, and the chain must not restart.
+type Lineage = { from: string; chain: string; depth?: number }
+async function storedLineage($: EngineInterface, sessionId: string): Promise<Lineage | undefined> {
+  try {
+    const v = await $.store.get(`lineage:${sessionId}`) as Partial<Lineage> | undefined
+    return typeof v?.from === 'string' && typeof v.chain === 'string' ? { from: v.from, chain: v.chain, depth: typeof v.depth === 'number' ? v.depth : undefined } : undefined
+  } catch {
+    return undefined
+  }
+}
+
+// After a hot reload the module no longer knows the session was seeded: the store's lineage says
+// so, and its floor (if it was measured) comes back too; else the next response measures one.
+// Without this a reloaded seeded session went by the bare threshold. Checked once per session.
+let adoptChecked: string | undefined
+async function adoptSeeded($: EngineInterface, sessionId: string) {
+  if (seededSession === sessionId || adoptChecked === sessionId) return
+  adoptChecked = sessionId
+  if (!await storedLineage($, sessionId)) return
+  seededSession = sessionId
+  const stored = await $.store.get(`floor:${sessionId}`)
+  floor = typeof stored === 'number' ? stored : undefined
+  await log($, `seeded session adopted session=${sessionId} floor=${floor ?? 'unmeasured'} (mod reloaded)`)
+}
+
+async function setFloor($: EngineInterface, sessionId: string, tokens: number, how: string) {
+  floor = tokens
+  await $.store.set(`floor:${sessionId}`, tokens)
+  await log($, `floor session=${sessionId} tokens=${tokens} (${how})`)
+  showHandedOff($, tokens)
+  await warnTightThreshold($, sessionId)
+}
+
+const readText = async ($: EngineInterface, path: string) => {
+  try {
+    const text = await $.fs.read(path)
+    if (typeof text === 'string' && text.trim()) return text
+  } catch {}
+  return undefined
+}
+
+// The session reported its handoff and the file is there: clear, and seed at the clear's SessionStart.
+async function clearFor($: EngineInterface, sessionId: string, p: Phase, skill: string, path: string, handoff: string, tokens: number) {
+  pending = { oldSession: sessionId, skill, path, tokens, marker: modeMarker(handoff) }
+  phase.delete(sessionId)
+  await $.store.set(`fired:${sessionId}`, 'clearing')
+  await log($, `handoff written session=${sessionId} skill=${skill} path=${path} tokens=${tokens}; queueing /clear`)
+  steps($, [{ mark: 'done', text: 'handoff written' }, { mark: 'spin', text: 'clearing' }])
+  // Not awaited: /clear runs once the session is idle, after this turn.
+  $.command.run({ command: 'clear' }).catch(async (err: unknown) => {
+    pending = undefined
+    // Back to requested: the next turn's end asks again.
+    phase.set(sessionId, { ...p, delivered: true, problem: CLEAR_REJECTED })
+    await $.store.set(`fired:${sessionId}`, `requested:${p.attempts}`)
+    failed($, '/clear was rejected', `the handoff is at ${path}; the next turn asks again`)
+    await log($, `clear rejected session=${sessionId} ${String(err)}`)
+  })
+}
+
 // Puts the session in `requested`, unless a kill switch, print mode or an earlier outcome says
 // no. Returns whether it did. The request itself goes out with deliver().
 async function startRequest($: EngineInterface, sessionId: string, tokens: number, threshold: number, via: string): Promise<boolean> {
@@ -124,7 +189,9 @@ async function deliver($: EngineInterface, sessionId: string, p: Phase, tokens: 
   await $.store.set(`fired:${sessionId}`, `requested:${p.attempts}`)
   await log($, `request ${p.attempts}/${MAX_REQUESTS} session=${sessionId} tokens=${tokens} via=${via}${p.problem ? ` problem=${p.problem}` : ''}`)
   if (p.attempts > 1) steps($, [{ mark: 'spin', text: `handoff requested (${p.attempts} of ${MAX_REQUESTS})` }])
-  return requestText({ tokens, threshold, attempt: p.attempts, problem: p.problem })
+  const text = requestText({ tokens, threshold, attempt: p.attempts, problem: p.problem })
+  p.problem = undefined // said once
+  return text
 }
 
 // At a turn's end with no usable sentinel: ask again as a prompt, or give up.
@@ -249,16 +316,14 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
     try {
-      if (e.agentId) return r // subagent turns fire turn.complete too
+      if (e.agentId || pending) return r // subagent turns fire turn.complete too
       const tokens = (await $.session.usage()).context.tokens
       const sessionId = await $.session.id()
+      await adoptSeeded($, sessionId)
       if (sessionId === seededSession && floor === undefined && tokens !== undefined) {
         // Fallback only: turn.step sets the floor from the seed turn's first response. Reached
         // when that response carried no usage.
-        floor = tokens
-        await log($, `floor set at turn end session=${sessionId} tokens=${tokens} (first response carried no usage)`)
-        showHandedOff($, tokens)
-        await warnTightThreshold($, sessionId)
+        await setFloor($, sessionId, tokens, 'turn end: first response carried no usage')
         return r
       }
       const threshold = await thresholdFor($, sessionId)
@@ -266,7 +331,20 @@ export const register: Register = (on, options) => {
       if (p) {
         // An interrupt is the person stepping in: not a failed attempt. The request waits.
         if (e.reason === 'aborted') return r
-        await nudge($, sessionId, p, tokens, threshold)
+        // Only a line that is the sentinel, naming a file that is there and not empty, counts.
+        const sentinel = parseSentinel(e.answer)
+        let problem: string | undefined
+        if (sentinel && 'error' in sentinel) problem = sentinel.error
+        else if (sentinel) {
+          const handoff = await readText($, sentinel.path)
+          if (handoff) {
+            await clearFor($, sessionId, p, sentinel.skill, sentinel.path, handoff, tokens ?? 0)
+            return r
+          }
+          problem = `handoff file not found: ${sentinel.path}`
+        }
+        if (problem) await log($, `sentinel not usable session=${sessionId}: ${problem}`)
+        await nudge($, sessionId, p, tokens, threshold, problem)
         return r
       }
       if (tokens === undefined || tokens < threshold) return r
@@ -284,9 +362,10 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     if (e.agentId) return r
     if (typeof r.text === 'string') unmeasured += Math.ceil(r.text.length / CHARS_PER_TOKEN)
-    if (r.deny !== undefined) return r
+    if (r.deny !== undefined || pending) return r
     try {
       const sessionId = await $.session.id()
+      await adoptSeeded($, sessionId)
       let p = await phaseOf($, sessionId)
       const tokens = (await $.session.usage()).context.tokens
       const projected = (tokens ?? 0) + unmeasured
@@ -308,6 +387,9 @@ export const register: Register = (on, options) => {
 
   // Bookkeeping only: what each response measured, and a seeded session's floor.
   on('turn.step', async function* ($, e, next) {
+    if (!e.agentId && seededSession === undefined) {
+      try { await adoptSeeded($, await $.session.id()) } catch {}
+    }
     const before = unmeasured
     const seeding = !e.agentId && seededSession !== undefined && floor === undefined
     const r = yield* next(e)
@@ -317,10 +399,7 @@ export const register: Register = (on, options) => {
     // The seed turn's first request is the fresh session's true starting size. Measuring at
     // the end of that turn instead let a busy first turn (47k to 129k of reads) set the floor at 129k.
     if (seeding && r.usage) {
-      floor = r.usage.input_tokens + r.usage.cache_read_input_tokens + r.usage.cache_creation_input_tokens
-      await log($, `floor session=${seededSession} tokens=${floor} (seed turn's first request)`)
-      showHandedOff($, floor)
-      await warnTightThreshold($, seededSession!)
+      await setFloor($, seededSession!, r.usage.input_tokens + r.usage.cache_read_input_tokens + r.usage.cache_creation_input_tokens, "seed turn's first request")
     }
     return r
   })
@@ -357,7 +436,34 @@ export const register: Register = (on, options) => {
   on('classic.SessionStart', async ($, e, next) => {
     const r = await next(e)
     // A /clear of the person's own leaves no handoff to report; the panel from the last one goes too.
-    if (e.source === 'clear' && shown) hidePanel($)
+    if (e.source === 'clear' && !pending && shown) hidePanel($)
+    if (e.source !== 'clear' || !pending) return r
+    const p = pending
+    pending = undefined
+    try {
+      const newSession = await $.session.id()
+      seededSession = newSession
+      adoptChecked = newSession
+      floor = undefined
+      unmeasured = 0
+      await $.store.set(`fired:${p.oldSession}`, `seeded:${newSession}`)
+      const own = await storedLineage($, p.oldSession)
+      // A session with no lineage started its chain at depth 1; one seeded before depth existed stays unknown.
+      const prior = own ? own.depth : 1
+      await $.store.set(`lineage:${newSession}`, { from: p.oldSession, chain: own?.chain ?? p.oldSession, depth: prior !== undefined ? prior + 1 : undefined })
+      handedFrom = { tokens: p.tokens, link: `file://${p.path}` }
+      steps($, [{ mark: 'done', text: 'handoff written' }, { mark: 'done', text: 'cleared' }, { mark: 'spin', text: 'starting the fresh session' }])
+      // One line on screen: the resume line the handoff skills understand. The model reads the file.
+      const text = seedText({ oldSession: p.oldSession, skill: p.skill, path: p.path, marker: p.marker })
+      await log($, `seeding new=${newSession} from=${p.oldSession} skill=${p.skill} path=${p.path}${p.marker ? ` marker=${p.marker.trim()}` : ''}`)
+      $.prompt.submit({ text }).catch((err: unknown) => {
+        handedFrom = undefined
+        failed($, 'the seed prompt was rejected', `paste this to carry on: Use ${p.skill} to resume from ${p.path}`)
+        return log($, `seed rejected ${String(err)}`)
+      })
+    } catch (err) {
+      await log($, `seed error ${String(err)}`)
+    }
     return r
   })
 }

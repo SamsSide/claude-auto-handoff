@@ -38,7 +38,7 @@ export function panelTree({ Box, Text, Markdown, Button }: Elements, p: Panel, f
           <Text dimColor={l.mark === 'done'}>{l.text}</Text>
         </Box>
       ))}
-      {p.link ? <Markdown text={`  [open brief](${p.link})`} /> : null}
+      {p.link ? <Markdown text={`  [open handoff](${p.link})`} /> : null}
       {p.sticky ? <Button key="dismiss" label="Dismiss" onPress={onDismiss} /> : null}
     </Box>
   )
